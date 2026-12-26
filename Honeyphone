@@ -1,0 +1,152 @@
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Optional
+
+import phonenumbers
+from phonenumbers import carrier, geocoder
+
+HONEYPHONE_OSS_VERSION = "0.1.0-oss"
+
+DEFAULT_SCRIPTS = [
+    "oui bonjour gerard au telephone j'ai essayé de vous appellé jeudi dernier",
+    "oui allo, oui bonjour elodie de …",
+    "oui bonjour guillaume à l'appareil",
+    "j'ai essayé de vous appeler",
+    "oui bonjour eloise de",
+    "oui bonjour mariline à l'appareil j'ai mon collègue qui a essayé de vous appeler mercredi dernier",
+    "oui bonjour gabrielle des energie fossiles",
+]
+
+
+def normalize_text(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    text = re.sub(r"[^a-z0-9\s']", " ", text.lower())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+@dataclass
+class IncomingCall:
+    honeypot_number: str
+    caller_number: str
+    ring_duration_s: float
+    transcript: str = ""
+    sip_ip: Optional[str] = None
+    ip_country: Optional[str] = None
+
+
+@dataclass
+class HoneyPhoneOSS:
+    honeypot_number: str
+    scripts: list[str] = field(default_factory=lambda: list(DEFAULT_SCRIPTS))
+    events: list[dict] = field(default_factory=list)
+
+    def _phone_meta(self, number: str) -> dict:
+        try:
+            parsed = phonenumbers.parse(number, "FR")
+            return {
+                "e164": phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
+                "country_code": parsed.country_code,
+                "region_estimate": geocoder.description_for_number(parsed, "fr"),
+                "carrier_estimate": carrier.name_for_number(parsed, "fr"),
+            }
+        except phonenumbers.NumberParseException:
+            return {
+                "e164": number,
+                "country_code": None,
+                "region_estimate": "inconnu",
+                "carrier_estimate": "inconnu",
+            }
+
+    def ingest_call(self, call: IncomingCall) -> dict:
+        norm_t = normalize_text(call.transcript)
+        matched = [
+            s for s in self.scripts if normalize_text(s) in norm_t or norm_t in normalize_text(s)
+        ]
+        is_ping = call.ring_duration_s <= 2.5
+        meta = self._phone_meta(call.caller_number)
+
+        mismatch = bool(
+            meta["country_code"] == 33
+            and call.ip_country
+            and call.ip_country.upper() != "FR"
+        )
+
+        score = 0
+        flags: list[str] = []
+        if is_ping:
+            score += 35
+            flags.append("PING_CALL")
+        if matched:
+            score += 45
+            flags.append("SCRIPT_MATCH")
+        if mismatch and call.ip_country:
+            score += 20
+            flags.append(f"SIP_IP_MISMATCH:{call.ip_country.upper()}")
+
+        record = {
+            "from": meta["e164"],
+            "to": call.honeypot_number,
+            "ring_duration_s": call.ring_duration_s,
+            "is_ping": is_ping,
+            "matched_scripts": matched,
+            "meta": meta,
+            "sip_ip": call.sip_ip,
+            "ip_country": call.ip_country,
+            "risk_score": min(score, 100),
+            "flags": flags,
+        }
+        self.events.append(record)
+        return record
+
+    def build_graph(self) -> dict:
+        nodes = {self.honeypot_number: {"id": self.honeypot_number, "type": "honeypot"}}
+        edges = defaultdict(lambda: {"count": 0, "ping_count": 0, "max_score": 0, "flags": set()})
+
+        for ev in self.events:
+            src, dst = ev["from"], ev["to"]
+            nodes[src] = {
+                "id": src,
+                "type": "caller",
+                "region_estimate": ev["meta"]["region_estimate"],
+                "carrier_estimate": ev["meta"]["carrier_estimate"],
+            }
+            edge = edges[(src, dst)]
+            edge["count"] += 1
+            edge["ping_count"] += int(ev["is_ping"])
+            edge["max_score"] = max(edge["max_score"], ev["risk_score"])
+            edge["flags"].update(ev["flags"])
+
+        return {
+            "product": "HoneyPhone OSS",
+            "version": HONEYPHONE_OSS_VERSION,
+            "nodes": list(nodes.values()),
+            "edges": [
+                {
+                    "source": src,
+                    "target": dst,
+                    "count": v["count"],
+                    "ping_count": v["ping_count"],
+                    "max_score": v["max_score"],
+                    "flags": sorted(v["flags"]),
+                }
+                for (src, dst), v in edges.items()
+            ],
+        }
+
+    def export_graph(self, path: str = "honeyphone_oss_graph.json") -> str:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.build_graph(), f, indent=2, ensure_ascii=False)
+        return path
+
+
+if __name__ == "__main__":
+    num = input("Numéro HoneyPhone OSS (ex. +33939000000) : ").strip() or "+33939000000"
+    hp = HoneyPhoneOSS(honeypot_number=num)
+    hp.ingest_call(IncomingCall(num, "+33186650000", 1.1, "", "185.220.101.4", "DE"))
+    hp.ingest_call(IncomingCall(num, "+33612345678", 14.0, "oui bonjour gabrielle des energie fossiles", "51.210.0.1", "FR"))
+    print("Exporté :", hp.export_graph())
