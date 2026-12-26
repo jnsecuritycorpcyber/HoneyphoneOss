@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Optional
 
 import phonenumbers
-from phonenumbers import carrier, geocoder
+from phonenumbers import carrier, geocoder, number_type
 
-HONEYPHONE_OSS_VERSION = "0.1.0-oss"
+HONEYPHONE_OSS_VERSION = "0.2.0-oss"
 
 DEFAULT_SCRIPTS = [
     "oui bonjour gerard au telephone j'ai essayé de vous appellé jeudi dernier",
@@ -22,11 +24,88 @@ DEFAULT_SCRIPTS = [
     "oui bonjour gabrielle des energie fossiles",
 ]
 
+SERVER_ASN_KEYWORDS = (
+    "ovh",
+    "hetzner",
+    "amazon",
+    "aws",
+    "google cloud",
+    "microsoft",
+    "azure",
+    "digitalocean",
+    "scaleway",
+    "contabo",
+    "linode",
+    "akamai",
+    "vultr",
+    "leaseweb",
+    "choopa",
+    "m247",
+    "datacamp",
+)
+
+VOIP_TRUNK_KEYWORDS = (
+    "twilio",
+    "bandwidth",
+    "telnyx",
+    "vonage",
+    "plivo",
+    "sinch",
+    "didww",
+    "voxbone",
+)
+
+FR_CARRIER_KEYWORDS = ("orange", "sfr", "bouygues", "free")
+
 
 def normalize_text(text: str) -> str:
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
     text = re.sub(r"[^a-z0-9\s']", " ", text.lower())
     return re.sub(r"\s+", " ", text).strip()
+
+
+def script_similarity(transcript: str, script: str) -> float:
+    a = normalize_text(transcript)
+    b = normalize_text(script)
+    if not a or not b:
+        return 0.0
+    if len(a) < 12 and a not in b:
+        return 0.0
+
+    seq_ratio = SequenceMatcher(None, a, b).ratio()
+    tok_a = {t for t in a.split() if len(t) > 2}
+    tok_b = {t for t in b.split() if len(t) > 2}
+    jaccard = (len(tok_a & tok_b) / len(tok_a | tok_b)) if (tok_a or tok_b) else 0.0
+    return 0.55 * seq_ratio + 0.45 * jaccard
+
+
+def classify_ip(sip_ip: Optional[str]) -> dict:
+    if not sip_ip:
+        return {"status": "missing", "routable": False}
+    try:
+        ip_obj = ipaddress.ip_address(sip_ip.strip())
+    except ValueError:
+        return {"status": "invalid", "routable": False, "ip": sip_ip}
+
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return {"status": "non_routable", "routable": False, "ip": str(ip_obj)}
+
+    doc_nets = (
+        ipaddress.ip_network("192.0.2.0/24"),
+        ipaddress.ip_network("198.51.100.0/24"),
+        ipaddress.ip_network("203.0.113.0/24"),
+    )
+    if isinstance(ip_obj, ipaddress.IPv4Address) and any(ip_obj in net for net in doc_nets):
+        return {"status": "documentation_range", "routable": False, "ip": str(ip_obj)}
+
+    return {"status": "public", "routable": True, "ip": str(ip_obj)}
 
 
 @dataclass
@@ -37,6 +116,10 @@ class IncomingCall:
     transcript: str = ""
     sip_ip: Optional[str] = None
     ip_country: Optional[str] = None
+    sip_asn_org: Optional[str] = None
+    stir_shaken: Optional[str] = None
+    user_agent: Optional[str] = None
+    timestamp_s: Optional[float] = None
 
 
 @dataclass
@@ -44,13 +127,30 @@ class HoneyPhoneOSS:
     honeypot_number: str
     scripts: list[str] = field(default_factory=lambda: list(DEFAULT_SCRIPTS))
     events: list[dict] = field(default_factory=list)
+    allowlisted_ips: set[str] = field(default_factory=set)
+    allowlisted_asns: set[str] = field(default_factory=set)
+    script_threshold: float = 0.62
+    burst_window_s: float = 120.0
+    burst_min_calls: int = 3
+    _recent_calls: dict[str, deque[float]] = field(
+        default_factory=lambda: defaultdict(deque), repr=False
+    )
 
     def _phone_meta(self, number: str) -> dict:
         try:
             parsed = phonenumbers.parse(number, "FR")
+            ntype = number_type(parsed)
+            type_name = {
+                phonenumbers.PhoneNumberType.MOBILE: "MOBILE",
+                phonenumbers.PhoneNumberType.FIXED_LINE: "FIXED_LINE",
+                phonenumbers.PhoneNumberType.VOIP: "VOIP",
+                phonenumbers.PhoneNumberType.TOLL_FREE: "TOLL_FREE",
+                phonenumbers.PhoneNumberType.PREMIUM_RATE: "PREMIUM_RATE",
+            }.get(ntype, "OTHER")
             return {
                 "e164": phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
                 "country_code": parsed.country_code,
+                "number_type": type_name,
                 "region_estimate": geocoder.description_for_number(parsed, "fr"),
                 "carrier_estimate": carrier.name_for_number(parsed, "fr"),
             }
@@ -58,66 +158,134 @@ class HoneyPhoneOSS:
             return {
                 "e164": number,
                 "country_code": None,
+                "number_type": "UNKNOWN",
                 "region_estimate": "inconnu",
                 "carrier_estimate": "inconnu",
             }
 
-    def ingest_call(self, call: IncomingCall) -> dict:
-        norm_t = normalize_text(call.transcript)
-        matched = [
-            s for s in self.scripts if normalize_text(s) in norm_t or norm_t in normalize_text(s)
-        ]
-        is_ping = call.ring_duration_s <= 2.5
-        meta = self._phone_meta(call.caller_number)
-
-        mismatch = bool(
-            meta["country_code"] == 33
-            and call.ip_country
-            and call.ip_country.upper() != "FR"
-        )
-
-        score = 0
+    def _detect_server_infra(self, call: IncomingCall, ip_info: dict) -> tuple[bool, list[str], int]:
         flags: list[str] = []
+        bonus = 0
+        asn_lower = (call.sip_asn_org or "").lower()
+        ua_lower = (call.user_agent or "").lower()
+
+        if call.sip_ip in self.allowlisted_ips or (asn_lower and asn_lower in self.allowlisted_asns):
+            return False, ["ALLOWLISTED_INFRA"], -25
+
+        if asn_lower:
+            if any(k in asn_lower for k in SERVER_ASN_KEYWORDS):
+                bonus += 35
+                flags.append("SERVER_DATACENTER_ASN")
+            elif any(k in asn_lower for k in VOIP_TRUNK_KEYWORDS):
+                bonus += 20
+                flags.append("WHOLESALE_VOIP_TRUNK")
+
+        if any(k in ua_lower for k in ("asterisk", "freeswitch", "sipp", "vicidial", "goip")):
+            bonus += 15
+            flags.append("AUTOMATED_SIP_UA")
+
+        if ip_info.get("routable") and call.ip_country:
+            country = call.ip_country.upper()
+            meta_cc = self._phone_meta(call.caller_number).get("country_code")
+            if meta_cc == 33 and country != "FR":
+                attestation = (call.stir_shaken or "").upper()
+                weight = 10 if attestation == "A" else 25
+                bonus += weight
+                flags.append(f"SIP_IP_MISMATCH:{country}")
+
+        if (call.stir_shaken or "").upper() in {"C", "NONE"}:
+            bonus += 10
+            flags.append(f"WEAK_STIR_SHAKEN:{(call.stir_shaken or '').upper()}")
+
+        return bonus >= 25, flags, bonus
+
+    def _detect_burst(self, caller_e164: str, ts: Optional[float]) -> bool:
+        if ts is None:
+            return False
+        q = self._recent_calls[caller_e164]
+        q.append(ts)
+        while q and (ts - q[0]) > self.burst_window_s:
+            q.popleft()
+        return len(q) >= self.burst_min_calls
+
+    def ingest_call(self, call: IncomingCall) -> dict:
+        meta = self._phone_meta(call.caller_number)
+        ip_info = classify_ip(call.sip_ip)
+
+        matched: list[dict] = []
+        for s in self.scripts:
+            sim = script_similarity(call.transcript, s)
+            if sim >= self.script_threshold:
+                matched.append({"script": s, "similarity": round(sim, 3)})
+
+        is_ping = call.ring_duration_s <= 2.5 and meta["number_type"] != "TOLL_FREE"
+        is_burst = self._detect_burst(meta["e164"], call.timestamp_s)
+        is_server_infra, infra_flags, infra_score = self._detect_server_infra(call, ip_info)
+
+        score = infra_score
+        flags: list[str] = list(infra_flags)
+
         if is_ping:
-            score += 35
+            score += 25
             flags.append("PING_CALL")
-        if matched:
-            score += 45
-            flags.append("SCRIPT_MATCH")
-        if mismatch and call.ip_country:
+        if is_burst:
             score += 20
-            flags.append(f"SIP_IP_MISMATCH:{call.ip_country.upper()}")
+            flags.append("CALL_BURST")
+        if matched:
+            score += 35
+            flags.append("SCRIPT_MATCH")
+
+        if meta["country_code"] == 33 and meta["number_type"] == "VOIP" and is_server_infra:
+            score += 10
+            flags.append("VIRTUAL_33_ON_SERVER")
+
+        carrier_lower = (meta["carrier_estimate"] or "").lower()
+        if meta["country_code"] == 33 and carrier_lower and not any(c in carrier_lower for c in FR_CARRIER_KEYWORDS):
+            flags.append("NON_MNO_FR_CARRIER")
 
         record = {
             "from": meta["e164"],
             "to": call.honeypot_number,
             "ring_duration_s": call.ring_duration_s,
             "is_ping": is_ping,
+            "is_burst": is_burst,
+            "is_server_infra": is_server_infra,
             "matched_scripts": matched,
             "meta": meta,
-            "sip_ip": call.sip_ip,
+            "ip_info": ip_info,
             "ip_country": call.ip_country,
-            "risk_score": min(score, 100),
-            "flags": flags,
+            "risk_score": max(0, min(score, 100)),
+            "flags": sorted(set(flags)),
         }
         self.events.append(record)
         return record
 
     def build_graph(self) -> dict:
         nodes = {self.honeypot_number: {"id": self.honeypot_number, "type": "honeypot"}}
-        edges = defaultdict(lambda: {"count": 0, "ping_count": 0, "max_score": 0, "flags": set()})
+        edges = defaultdict(
+            lambda: {
+                "count": 0,
+                "ping_count": 0,
+                "server_hits": 0,
+                "max_score": 0,
+                "flags": set(),
+            }
+        )
 
         for ev in self.events:
             src, dst = ev["from"], ev["to"]
             nodes[src] = {
                 "id": src,
                 "type": "caller",
+                "number_type": ev["meta"]["number_type"],
                 "region_estimate": ev["meta"]["region_estimate"],
                 "carrier_estimate": ev["meta"]["carrier_estimate"],
+                "server_infra": ev["is_server_infra"],
             }
             edge = edges[(src, dst)]
             edge["count"] += 1
             edge["ping_count"] += int(ev["is_ping"])
+            edge["server_hits"] += int(ev["is_server_infra"])
             edge["max_score"] = max(edge["max_score"], ev["risk_score"])
             edge["flags"].update(ev["flags"])
 
@@ -131,6 +299,7 @@ class HoneyPhoneOSS:
                     "target": dst,
                     "count": v["count"],
                     "ping_count": v["ping_count"],
+                    "server_hits": v["server_hits"],
                     "max_score": v["max_score"],
                     "flags": sorted(v["flags"]),
                 }
@@ -147,6 +316,30 @@ class HoneyPhoneOSS:
 if __name__ == "__main__":
     num = input("Numéro HoneyPhone OSS (ex. +33939000000) : ").strip() or "+33939000000"
     hp = HoneyPhoneOSS(honeypot_number=num)
-    hp.ingest_call(IncomingCall(num, "+33186650000", 1.1, "", "185.220.101.4", "DE"))
-    hp.ingest_call(IncomingCall(num, "+33612345678", 14.0, "oui bonjour gabrielle des energie fossiles", "51.210.0.1", "FR"))
+    hp.ingest_call(
+        IncomingCall(
+            num,
+            "+33186650000",
+            1.1,
+            "",
+            "51.77.0.1",
+            "DE",
+            sip_asn_org="OVH SAS",
+            stir_shaken="NONE",
+            timestamp_s=1000.0,
+        )
+    )
+    hp.ingest_call(
+        IncomingCall(
+            num,
+            "+33612345678",
+            14.0,
+            "oui bonjour gabrielle des energie fossiles",
+            "51.210.0.1",
+            "FR",
+            sip_asn_org="Orange SA",
+            stir_shaken="A",
+            timestamp_s=1060.0,
+        )
+    )
     print("Exporté :", hp.export_graph())
