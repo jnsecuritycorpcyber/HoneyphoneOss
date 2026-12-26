@@ -17,6 +17,8 @@ from uuid import uuid4
 import phonenumbers
 from phonenumbers import carrier, geocoder, number_type
 
+from honeyphone import DEFAULT_SCRIPTS, match_scripts
+
 try:
     import geoip2.database  # type: ignore
 except ImportError:  # pragma: no cover
@@ -85,9 +87,18 @@ class MaxMindEnricher:
 
 
 class HoneyPhoneEngine:
-    def __init__(self, db_path: str, watched_number: str, enricher: MaxMindEnricher) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        watched_number: str,
+        enricher: MaxMindEnricher,
+        scripts: Optional[list[str]] = None,
+        script_threshold: float = 0.62,
+    ) -> None:
         self.watched_number = watched_number
         self.enricher = enricher
+        self.scripts = list(scripts) if scripts is not None else list(DEFAULT_SCRIPTS)
+        self.script_threshold = script_threshold
         self.lock = threading.Lock()
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_db()
@@ -172,11 +183,14 @@ class HoneyPhoneEngine:
         pai = payload.get("pai_header")
         stir = payload.get("stir_shaken")
         ring_s = float(payload.get("ring_duration_s") or 0.0)
+        transcript = str(payload.get("transcript", ""))
+
+        script_hits = match_scripts(transcript, self.scripts, self.script_threshold)
 
         text_blob = " ".join(
             str(x)
             for x in (
-                payload.get("transcript", ""),
+                transcript,
                 payload.get("dtmf_or_callback", ""),
                 sip_contact or "",
                 pai or "",
@@ -211,6 +225,9 @@ class HoneyPhoneEngine:
         if ring_s <= 2.5:
             score += 25
             clues.append("SHORT_RING_PING")
+        if script_hits:
+            score += 30
+            clues.append("SCRIPT_MATCH")
         if ip_info["country_iso"] and caller_meta["cc"] == 33 and ip_info["country_iso"] != "FR":
             score += 20
             clues.append(f"COUNTRY_MISMATCH:CALLER_FR_VS_IP_{ip_info['country_iso']}")
@@ -249,7 +266,12 @@ class HoneyPhoneEngine:
                 clues.append("REPEAT_CALLER_PATTERN")
 
             score = min(score, 100)
-            artifacts = {"emails": emails, "urls": urls, "alt_numbers": alt_numbers}
+            artifacts = {
+                "emails": emails,
+                "urls": urls,
+                "alt_numbers": alt_numbers,
+                "script_hits": script_hits,
+            }
 
             with self.conn:
                 self.conn.execute(
@@ -316,12 +338,14 @@ class HoneyPhoneEngine:
         hashes = sorted({r[10] for r in rows if r[10]})
         emails: set[str] = set()
         alt_nums: set[str] = set()
+        script_matches: list[dict] = []
         habits = defaultdict(int)
 
         for r in rows:
             art = json.loads(r[11])
             emails.update(art.get("emails", []))
             alt_nums.update(art.get("alt_numbers", []))
+            script_matches.extend(art.get("script_hits", []))
             hour = r[0][11:13] if len(r[0]) >= 13 else "??"
             habits[f"hour_{hour}"] += 1
 
@@ -345,6 +369,7 @@ class HoneyPhoneEngine:
             "linked_numbers_by_fingerprint": sorted(linked_callers),
             "emails_observed": sorted(emails),
             "alt_numbers_observed": sorted(alt_nums),
+            "script_matches": script_matches,
             "hour_habits": dict(sorted(habits.items())),
             "max_risk_score": max((r[13] for r in rows), default=0),
         }
