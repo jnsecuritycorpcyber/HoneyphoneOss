@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import socket
+import urllib.request
+from datetime import datetime, timezone
+from typing import Optional
+
+SDP_MEDIA_IP_RE = re.compile(r"^c=IN IP4\s+([0-9.]+)", re.MULTILINE)
+
+
+def parse_sip_invite_payload(
+    raw_sip: str,
+    src_ip: str,
+    src_port: int,
+    dst_port: int,
+    watched_number: str,
+) -> Optional[dict]:
+    lines = raw_sip.splitlines()
+    if not lines or not lines[0].startswith("INVITE "):
+        return None
+
+    headers: dict[str, str] = {}
+    body_start = len(lines)
+    for idx, line in enumerate(lines[1:], start=1):
+        if line.strip() == "":
+            body_start = idx + 1
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+    body = "\n".join(lines[body_start:])
+    sdp_match = SDP_MEDIA_IP_RE.search(body)
+    rtp_ip = sdp_match.group(1) if sdp_match else None
+
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "honeypot_number": watched_number,
+        "caller_number": headers.get("from", ""),
+        "source_ip": src_ip,
+        "transport": "UDP",
+        "src_port": src_port,
+        "dst_port": dst_port,
+        "rtp_ip": rtp_ip,
+        "user_agent": headers.get("user-agent"),
+        "sip_call_id": headers.get("call-id"),
+        "sip_contact": headers.get("contact"),
+        "pai_header": headers.get("p-asserted-identity"),
+        "stir_shaken": headers.get("identity") or headers.get("x-stir-shaken"),
+        "ring_duration_s": 0.0,
+    }
+
+
+def post_ingest(ingest_url: str, payload: dict, timeout: float = 5.0) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        ingest_url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_capture(args: argparse.Namespace) -> None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((args.bind_host, args.bind_port))
+    print(f"Capture SIP UDP sur {args.bind_host}:{args.bind_port} -> {args.out_jsonl}")
+
+    try:
+        with open(args.out_jsonl, "a", encoding="utf-8") as out_f:
+            while True:
+                data, (src_ip, src_port) = sock.recvfrom(65535)
+                raw_sip = data.decode("utf-8", errors="ignore")
+                payload = parse_sip_invite_payload(
+                    raw_sip=raw_sip,
+                    src_ip=src_ip,
+                    src_port=src_port,
+                    dst_port=args.bind_port,
+                    watched_number=args.watched_number,
+                )
+                if not payload:
+                    continue
+
+                out_f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                out_f.flush()
+
+                if args.ingest_url:
+                    try:
+                        res = post_ingest(args.ingest_url, payload)
+                        print(f"[{res.get('event_id')}] {payload['caller_number']} score={res.get('risk_score')}")
+                    except Exception as exc:
+                        print(f"Erreur envoi /ingest : {exc}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sock.close()
+
+
+def run_replay(args: argparse.Namespace) -> None:
+    if not args.ingest_url:
+        raise SystemExit("--ingest-url est requis en mode replay.")
+    with open(args.input_jsonl, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            payload = json.loads(line)
+            res = post_ingest(args.ingest_url, payload)
+            print(f"[{res.get('event_id')}] {payload.get('caller_number')} score={res.get('risk_score')}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Collecteur / relay de payloads d'interception SIP.")
+    parser.add_argument("--mode", choices=["capture", "replay"], required=True)
+    parser.add_argument("--watched-number", required=True, help="Numéro E.164 surveillé")
+    parser.add_argument("--bind-host", default="127.0.0.1")
+    parser.add_argument("--bind-port", type=int, default=5060)
+    parser.add_argument("--out-jsonl", default="captured_payloads.jsonl")
+    parser.add_argument("--input-jsonl", default="captured_payloads.jsonl")
+    parser.add_argument("--ingest-url", default="http://127.0.0.1:8787/ingest")
+    args = parser.parse_args()
+
+    if args.mode == "capture":
+        run_capture(args)
+    else:
+        run_replay(args)
+
+
+if __name__ == "__main__":
+    main()
