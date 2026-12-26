@@ -1,16 +1,22 @@
 HoneyPhone OSS
 
-Honeypot téléphonique en Python pour ingérer des appels entrants via un connecteur SIP/PBX ou webhook, repérer les ping calls et scripts connus, croiser l'indicatif avec l'IP/ASN (bases locales MaxMind optionnelles), regrouper les indices par empreinte de connexion et exporter logs + graphe JSON.
+Honeypot téléphonique en Python modulaire composé de trois fichiers reliés : honeyphone.py (scripts de démarchage/fraude codés en dur et matching), honeyphone_server.py (moteur SQLite, enrichissement MaxMind optionnel, empreintes conn_hash, API /ingest et /dossier, listener SIP UDP optionnel) et sip_intercept_relay.py (capture UDP SIP INVITE et rejeu/envoi de payloads vers /ingest).
 
 Note : un numéro affiché (comme +33) peut être spoofé. L'analyse phonenumbers, la résolution IP/ASN et les empreintes fournissent des indices de corrélation, pas une preuve d'identité ni de localisation physique exacte.
 
+Architecture des fichiers
+- honeyphone.py : contient DEFAULT_SCRIPTS, normalize_text(), script_similarity() et match_scripts().
+- honeyphone_server.py : contient MaxMindEnricher, HoneyPhoneEngine, start_sip_udp_listener(), le serveur HTTP (POST /ingest, GET /dossier/<numero_e164>) et la persistance SQLite.
+- sip_intercept_relay.py : script dédié à la capture UDP SIP (--mode capture, extraction des en-têtes et de l'IP SDP c=IN IP4, export JSONL) et au rejeu (--mode replay) vers POST /ingest.
+
 Fonctionnalités
+- Détection de scripts : correspondance floue sur DEFAULT_SCRIPTS (ou ta propre liste) avec ajout du flag SCRIPT_MATCH et conservation des correspondances dans le dossier.
 - Ingestion réelle : serveur HTTP local (POST /ingest) et consultation de dossier (GET /dossier/<numero_e164>).
-- Persistance SQLite : historique des appels, index sur conn_hash et caller_e164.
-- Analyse téléphonique : format E.164, indicatif pays, type de ligne, région et opérateur estimés via phonenumbers.
-- Indices réseau & spoofing : détection des ping calls (sonnerie inférieure ou égale à 2,5 s), écart pays IP vs indicatif +33, séparation IP SIP / IP RTP, écart P-Asserted-Identity, attestation STIR/SHAKEN faible ou absente.
-- Empreintes & corrélation : hash de connexion (conn_hash), habitudes horaires, recoupement de numéros partageant la même empreinte, extraction d'e-mails/URLs/numéros alternatifs présents dans le transcript, DTMF ou en-têtes.
-- Score & export : score de risque de 0 à 100 et export de graphe (nodes / edges).
+- Persistance SQLite : table calls avec index sur conn_hash et caller_e164.
+- Analyse téléphonique : extraction des URI SIP (sip:, sips:, tel:), format E.164, indicatif pays, type de ligne, région et opérateur estimés via phonenumbers.
+- Indices réseau & spoofing : ping calls (sonnerie inférieure ou égale à 2,5 s), écart pays IP / +33, séparation IP SIP / IP RTP, écart P-Asserted-Identity, attestation STIR/SHAKEN faible ou absente, recoupement de numéros partageant le même conn_hash et motifs d'appels répétés.
+- Extraction d'artefacts : e-mails, URLs et numéros alternatifs présents dans le transcript, le DTMF/callback, Contact ou PAI.
+- Capture socket dédiée : collecte des trames INVITE en JSONL et transfert optionnel vers /ingest.
 
 Prérequis
 - Python 3.10+
@@ -27,16 +33,24 @@ pip install phonenumbers geoip2
 (Sur Windows : .venv\Scripts\activate)
 
 Lancement
+Terminal 1 - Moteur et API (avec listener SIP UDP optionnel) :
 export GEOIP_COUNTRY_DB=/chemin/GeoLite2-Country.mmdb
 export GEOIP_ASN_DB=/chemin/GeoLite2-ASN.mmdb
-python honeyphone_real.py
+SIP_UDP_PORT=5060 python honeyphone_server.py
 
-Le script demande le numéro E.164 à surveiller et démarre l'écoute sur 127.0.0.1:8787.
+Terminal 2 - Capture UDP dédiée et transfert vers /ingest :
+python sip_intercept_relay.py --mode capture --watched-number +33939000000 --bind-port 5061 --ingest-url [http://127.0.0.1:8787/ingest](http://127.0.0.1:8787/ingest)
+
+Rejeu d'un fichier JSONL capturé :
+python sip_intercept_relay.py --mode replay --watched-number +33939000000 --input-jsonl captured_payloads.jsonl --ingest-url [http://127.0.0.1:8787/ingest](http://127.0.0.1:8787/ingest)
+
+Consultation d'un dossier :
+curl "[http://127.0.0.1:8787/dossier/%2B33612345678](http://127.0.0.1:8787/dossier/%2B33612345678)"
 
 Limites & sécurité
-- Nécessite un PBX/SBC/opérateur ou script externe pour pousser les événements réels vers /ingest.
+- Nécessite un PBX/SBC, un opérateur ou un flux SIP réel pour alimenter /ingest ou le socket UDP.
 - Pas d'authentification ni de TLS intégrés : garder sur 127.0.0.1 ou placer derrière un reverse proxy authentifié.
-- L'extraction d'e-mails/URLs ne fonctionne que sur ce qui est explicitement exposé dans le flux.
+- Le listener socket n'extrait que les en-têtes/IP observables ; il ne peut pas révéler l'identité cachée derrière un spoofing.
 - Vérifier les obligations légales (RGPD, télécoms, rétention des logs) avant mise en service.
 
 Licence
