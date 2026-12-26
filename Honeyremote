@@ -1,0 +1,492 @@
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socketserver
+import sqlite3
+import time
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+DB_PATH = os.getenv(
+    "HONEYPHONE_DB",
+    "honeyphone_real.sqlite"
+)
+
+HOST = os.getenv("REMOTE_HOST", "127.0.0.1")
+PORT = int(os.getenv("REMOTE_PORT", "9900"))
+
+REPORT_DIR = Path("reports")
+REPORT_DIR.mkdir(exist_ok=True)
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def initialize():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS operator_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_review_event
+            ON operator_reviews(event_id)
+        """)
+
+
+def send(writer, message=""):
+    writer.write(str(message) + "\n")
+    writer.flush()
+
+
+def get_event(event_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM calls WHERE event_id = ?",
+            (event_id,)
+        ).fetchone()
+
+
+def recent_events(limit=20):
+    with db() as conn:
+        return conn.execute("""
+            SELECT rowid AS db_id, *
+            FROM calls
+            ORDER BY rowid DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+
+def show_event(writer, event):
+    clues = json.loads(event["clues_json"] or "[]")
+    artifacts = json.loads(event["artifacts_json"] or "{}")
+
+    send(writer, "")
+    send(writer, "=" * 58)
+    send(writer, "HONEYPHONE - EVENT INSPECTION")
+    send(writer, "=" * 58)
+
+    fields = [
+        ("Event ID", "event_id"),
+        ("Timestamp", "ts_utc"),
+        ("Watched number", "watched_number"),
+        ("Caller", "caller_e164"),
+        ("Caller country code", "caller_cc"),
+        ("Number type", "number_type"),
+        ("Carrier", "carrier"),
+        ("Region", "region"),
+        ("Source IP", "source_ip"),
+        ("IP country", "ip_country"),
+        ("ASN", "asn"),
+        ("ASN organization", "asn_org"),
+        ("RTP IP", "rtp_ip"),
+        ("Transport", "transport"),
+        ("Source port", "src_port"),
+        ("Destination port", "dst_port"),
+        ("User-Agent", "user_agent"),
+        ("SIP Call-ID", "sip_call_id"),
+        ("SIP Contact", "sip_contact"),
+        ("PAI", "pai_header"),
+        ("STIR/SHAKEN", "stir_shaken"),
+        ("Ring duration", "ring_duration_s"),
+        ("Risk score", "risk_score"),
+    ]
+
+    for label, key in fields:
+        send(writer, f"{label:22}: {event[key]}")
+
+    send(writer, "\n[DETECTION CLUES]")
+    for clue in clues:
+        send(writer, f" [+] {clue}")
+
+    send(writer, "\n[EXTRACTED ARTIFACTS]")
+    send(writer, json.dumps(
+        artifacts,
+        indent=2,
+        ensure_ascii=False
+    ))
+
+    send(writer, "=" * 58)
+
+
+def show_status(writer):
+    with db() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM calls"
+        ).fetchone()[0]
+
+        high = conn.execute(
+            "SELECT COUNT(*) FROM calls WHERE risk_score >= 70"
+        ).fetchone()[0]
+
+        reviewed = conn.execute(
+            "SELECT COUNT(*) FROM operator_reviews"
+        ).fetchone()[0]
+
+    send(writer, "HONEYPHONE STATUS")
+    send(writer, f"Database       : {DB_PATH}")
+    send(writer, f"Total events   : {total}")
+    send(writer, f"High risk      : {high}")
+    send(writer, f"Operator reviews: {reviewed}")
+
+
+def explain_event(writer, event_id):
+    event = get_event(event_id)
+
+    if event is None:
+        send(writer, "EVENT NOT FOUND")
+        return
+
+    clues = json.loads(event["clues_json"] or "[]")
+
+    send(writer, f"Event: {event_id}")
+    send(writer, f"Risk score: {event['risk_score']}/100")
+    send(writer, "Evidence:")
+
+    for clue in clues:
+        send(writer, f" - {clue}")
+
+    send(writer, "Reminder: heuristic score, not a probability.")
+
+
+def review_event(writer, event_id, decision, reason, operator):
+    if get_event(event_id) is None:
+        send(writer, "EVENT NOT FOUND")
+        return
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO operator_reviews
+            (event_id, decision, reason, operator, timestamp)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            event_id,
+            decision,
+            reason,
+            operator,
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+    send(writer, f"Review saved: {decision}")
+
+
+def review_history(writer, event_id):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT decision, reason, operator, timestamp
+            FROM operator_reviews
+            WHERE event_id = ?
+            ORDER BY timestamp DESC
+        """, (event_id,)).fetchall()
+
+    if not rows:
+        send(writer, "No review history.")
+        return
+
+    for row in rows:
+        send(writer, (
+            f"{row['timestamp']} | {row['operator']} | "
+            f"{row['decision']} | {row['reason']}"
+        ))
+
+
+def pending_reviews(writer):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT c.event_id, c.caller_e164,
+                   c.risk_score, c.ts_utc
+            FROM calls c
+            WHERE NOT EXISTS (
+                SELECT 1 FROM operator_reviews r
+                WHERE r.event_id = c.event_id
+            )
+            ORDER BY c.ts_utc DESC
+            LIMIT 50
+        """).fetchall()
+
+    for row in rows:
+        send(writer, (
+            f"{row['event_id']} | "
+            f"{row['caller_e164']} | "
+            f"RISK {row['risk_score']} | "
+            f"{row['ts_utc']}"
+        ))
+
+
+def generate_report(writer, event_id):
+    event = get_event(event_id)
+
+    if event is None:
+        send(writer, "EVENT NOT FOUND")
+        return
+
+    report = dict(event)
+
+    report["clues"] = json.loads(
+        report.pop("clues_json") or "[]"
+    )
+
+    report["artifacts"] = json.loads(
+        report.pop("artifacts_json") or "{}"
+    )
+
+    with db() as conn:
+        reviews = conn.execute("""
+            SELECT decision, reason, operator, timestamp
+            FROM operator_reviews
+            WHERE event_id = ?
+            ORDER BY timestamp
+        """, (event_id,)).fetchall()
+
+    report["operator_reviews"] = [
+        dict(row) for row in reviews
+    ]
+
+    report["generated_at"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    path = REPORT_DIR / f"{event_id}.json"
+
+    path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+    send(writer, f"REPORT CREATED: {path}")
+
+
+def screenmonitorlive(writer):
+    send(writer, "")
+    send(writer, "HONEYPHONE SCREENMONITOR LIVE")
+    send(writer, "Waiting for new events...")
+    send(writer, "Disconnect Netcat to stop monitoring.")
+
+    with db() as conn:
+        last_id = conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM calls"
+        ).fetchone()[0]
+
+    while True:
+        try:
+            with db() as conn:
+                rows = conn.execute("""
+                    SELECT rowid AS db_id, *
+                    FROM calls
+                    WHERE rowid > ?
+                    ORDER BY rowid ASC
+                """, (last_id,)).fetchall()
+
+            for event in rows:
+                last_id = event["db_id"]
+                show_event(writer, event)
+
+            time.sleep(1)
+
+        except (OSError, sqlite3.Error):
+            return
+
+
+def command(writer, line, operator):
+    if not line.strip():
+        return False
+
+    # Les commandes avec séparateur conservent leur raison complète.
+    if "|" in line:
+        command_part, reason = line.split("|", 1)
+
+        try:
+            parts = shlex.split(command_part)
+        except ValueError:
+            send(writer, "Invalid command syntax.")
+            return False
+
+        if len(parts) == 2 and parts[0] == "false-positive":
+            review_event(
+                writer,
+                parts[1],
+                "FALSE_POSITIVE",
+                reason.strip(),
+                operator
+            )
+            return False
+
+        if len(parts) == 2 and parts[0] == "confirm":
+            review_event(
+                writer,
+                parts[1],
+                "CONFIRMED",
+                reason.strip(),
+                operator
+            )
+            return False
+
+    try:
+        args = shlex.split(line)
+    except ValueError:
+        send(writer, "Invalid command syntax.")
+        return False
+
+    if not args:
+        return False
+
+    cmd = args[0].lower()
+
+    if cmd == "help":
+        send(writer, """
+COMMANDS
+-----------------------------------
+help
+status
+stats
+last [N]
+inspect EVENT_ID
+explain EVENT_ID
+review
+history EVENT_ID
+false-positive EVENT_ID | reason
+confirm EVENT_ID | reason
+report EVENT_ID
+screenmonitorlive
+quit
+-----------------------------------
+""")
+
+    elif cmd == "status":
+        show_status(writer)
+
+    elif cmd == "stats":
+        with db() as conn:
+            rows = conn.execute("""
+                SELECT risk_score, COUNT(*) AS total
+                FROM calls
+                GROUP BY risk_score
+                ORDER BY risk_score
+            """).fetchall()
+
+        for row in rows:
+            send(writer, f"Score {row['risk_score']}: {row['total']}")
+
+    elif cmd == "last":
+        try:
+            limit = int(args[1]) if len(args) > 1 else 20
+            limit = max(1, min(limit, 100))
+        except ValueError:
+            send(writer, "Invalid limit.")
+            return False
+
+        for event in reversed(recent_events(limit)):
+            show_event(writer, event)
+
+    elif cmd == "inspect" and len(args) == 2:
+        event = get_event(args[1])
+
+        if event is None:
+            send(writer, "EVENT NOT FOUND")
+        else:
+            show_event(writer, event)
+
+    elif cmd == "explain" and len(args) == 2:
+        explain_event(writer, args[1])
+
+    elif cmd == "review":
+        pending_reviews(writer)
+
+    elif cmd == "history" and len(args) == 2:
+        review_history(writer, args[1])
+
+    elif cmd == "report" and len(args) == 2:
+        generate_report(writer, args[1])
+
+    elif cmd == "screenmonitorlive":
+        screenmonitorlive(writer)
+        return False
+
+    elif cmd in ("quit", "exit"):
+        send(writer, "Disconnected.")
+        return True
+
+    else:
+        send(writer, "Unknown command. Type help.")
+
+    return False
+
+
+class Handler(socketserver.StreamRequestHandler):
+
+    def handle(self):
+        writer = self.wfile
+
+        send(writer, "======================================")
+        send(writer, "       HONEYPHONE OSS REMOTE")
+        send(writer, "======================================")
+        send(writer, "Operator name:")
+
+        operator = self.rfile.readline().decode(
+            "utf-8", errors="replace"
+        ).strip()
+
+        if not operator or len(operator) > 64:
+            send(writer, "Invalid operator.")
+            return
+
+        send(writer, f"Connected as {operator}")
+        send(writer, "Type help for commands.")
+
+        while True:
+            send(writer, "")
+            send(writer, "honeyphone> ")
+
+            line = self.rfile.readline()
+
+            if not line:
+                break
+
+            try:
+                if command(
+                    writer,
+                    line.decode("utf-8", errors="replace").strip(),
+                    operator
+                ):
+                    break
+
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                send(writer, f"Operation failed: {exc}")
+
+
+class RemoteServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def main():
+    initialize()
+
+    print("[HONEYPHONE REMOTE]")
+    print(f"Database: {DB_PATH}")
+    print(f"Listening: {HOST}:{PORT}")
+
+    with RemoteServer((HOST, PORT), Handler) as server:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopping remote console.")
+
+
+if __name__ == "__main__":
+    main()
