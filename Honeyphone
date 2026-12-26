@@ -1,345 +1,403 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import os
 import re
-import unicodedata
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
-from difflib import SequenceMatcher
+import sqlite3
+import threading
+from collections import defaultdict
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
+from uuid import uuid4
 
 import phonenumbers
 from phonenumbers import carrier, geocoder, number_type
 
-HONEYPHONE_OSS_VERSION = "0.2.0-oss"
+try:
+    import geoip2.database  # type: ignore
+except ImportError:  # pragma: no cover
+    geoip2 = None
 
-DEFAULT_SCRIPTS = [
-    "oui bonjour gerard au telephone j'ai essayé de vous appellé jeudi dernier",
-    "oui allo, oui bonjour elodie de …",
-    "oui bonjour guillaume à l'appareil",
-    "j'ai essayé de vous appeler",
-    "oui bonjour eloise de",
-    "oui bonjour mariline à l'appareil j'ai mon collègue qui a essayé de vous appeler mercredi dernier",
-    "oui bonjour gabrielle des energie fossiles",
-]
-
-SERVER_ASN_KEYWORDS = (
-    "ovh",
-    "hetzner",
-    "amazon",
-    "aws",
-    "google cloud",
-    "microsoft",
-    "azure",
-    "digitalocean",
-    "scaleway",
-    "contabo",
-    "linode",
-    "akamai",
-    "vultr",
-    "leaseweb",
-    "choopa",
-    "m247",
-    "datacamp",
-)
-
-VOIP_TRUNK_KEYWORDS = (
-    "twilio",
-    "bandwidth",
-    "telnyx",
-    "vonage",
-    "plivo",
-    "sinch",
-    "didww",
-    "voxbone",
-)
-
-FR_CARRIER_KEYWORDS = ("orange", "sfr", "bouygues", "free")
+EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
+URL_RE = re.compile(r"\bhttps?://[^\s<>\"']+\b", re.IGNORECASE)
+PHONE_IN_TEXT_RE = re.compile(r"(?:\+|00)?[1-9]\d{6,14}")
 
 
-def normalize_text(text: str) -> str:
-    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^a-z0-9\s']", " ", text.lower())
-    return re.sub(r"\s+", " ", text).strip()
+class MaxMindEnricher:
+    def __init__(self, country_db: Optional[str], asn_db: Optional[str]) -> None:
+        self._country = None
+        self._asn = None
+        if geoip2 is not None:
+            if country_db and os.path.exists(country_db):
+                self._country = geoip2.database.Reader(country_db)
+            if asn_db and os.path.exists(asn_db):
+                self._asn = geoip2.database.Reader(asn_db)
 
-
-def script_similarity(transcript: str, script: str) -> float:
-    a = normalize_text(transcript)
-    b = normalize_text(script)
-    if not a or not b:
-        return 0.0
-    if len(a) < 12 and a not in b:
-        return 0.0
-
-    seq_ratio = SequenceMatcher(None, a, b).ratio()
-    tok_a = {t for t in a.split() if len(t) > 2}
-    tok_b = {t for t in b.split() if len(t) > 2}
-    jaccard = (len(tok_a & tok_b) / len(tok_a | tok_b)) if (tok_a or tok_b) else 0.0
-    return 0.55 * seq_ratio + 0.45 * jaccard
-
-
-def classify_ip(sip_ip: Optional[str]) -> dict:
-    if not sip_ip:
-        return {"status": "missing", "routable": False}
-    try:
-        ip_obj = ipaddress.ip_address(sip_ip.strip())
-    except ValueError:
-        return {"status": "invalid", "routable": False, "ip": sip_ip}
-
-    if (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    ):
-        return {"status": "non_routable", "routable": False, "ip": str(ip_obj)}
-
-    doc_nets = (
-        ipaddress.ip_network("192.0.2.0/24"),
-        ipaddress.ip_network("198.51.100.0/24"),
-        ipaddress.ip_network("203.0.113.0/24"),
-    )
-    if isinstance(ip_obj, ipaddress.IPv4Address) and any(ip_obj in net for net in doc_nets):
-        return {"status": "documentation_range", "routable": False, "ip": str(ip_obj)}
-
-    return {"status": "public", "routable": True, "ip": str(ip_obj)}
-
-
-@dataclass
-class IncomingCall:
-    honeypot_number: str
-    caller_number: str
-    ring_duration_s: float
-    transcript: str = ""
-    sip_ip: Optional[str] = None
-    ip_country: Optional[str] = None
-    sip_asn_org: Optional[str] = None
-    stir_shaken: Optional[str] = None
-    user_agent: Optional[str] = None
-    timestamp_s: Optional[float] = None
-
-
-@dataclass
-class HoneyPhoneOSS:
-    honeypot_number: str
-    scripts: list[str] = field(default_factory=lambda: list(DEFAULT_SCRIPTS))
-    events: list[dict] = field(default_factory=list)
-    allowlisted_ips: set[str] = field(default_factory=set)
-    allowlisted_asns: set[str] = field(default_factory=set)
-    script_threshold: float = 0.62
-    burst_window_s: float = 120.0
-    burst_min_calls: int = 3
-    _recent_calls: dict[str, deque[float]] = field(
-        default_factory=lambda: defaultdict(deque), repr=False
-    )
-
-    def _phone_meta(self, number: str) -> dict:
+    def lookup(self, ip_str: Optional[str]) -> dict:
+        if not ip_str:
+            return {"ip": None, "routable": False, "country_iso": None, "asn": None, "asn_org": None}
         try:
-            parsed = phonenumbers.parse(number, "FR")
-            ntype = number_type(parsed)
-            type_name = {
-                phonenumbers.PhoneNumberType.MOBILE: "MOBILE",
-                phonenumbers.PhoneNumberType.FIXED_LINE: "FIXED_LINE",
-                phonenumbers.PhoneNumberType.VOIP: "VOIP",
-                phonenumbers.PhoneNumberType.TOLL_FREE: "TOLL_FREE",
-                phonenumbers.PhoneNumberType.PREMIUM_RATE: "PREMIUM_RATE",
-            }.get(ntype, "OTHER")
+            ip_obj = ipaddress.ip_address(ip_str.strip())
+        except ValueError:
+            return {"ip": ip_str, "routable": False, "country_iso": None, "asn": None, "asn_org": None}
+
+        routable = not (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+        out = {
+            "ip": str(ip_obj),
+            "routable": routable,
+            "country_iso": None,
+            "asn": None,
+            "asn_org": None,
+        }
+        if not routable:
+            return out
+
+        if self._country is not None:
+            try:
+                out["country_iso"] = self._country.country(out["ip"]).country.iso_code
+            except Exception:
+                pass
+        if self._asn is not None:
+            try:
+                r = self._asn.asn(out["ip"])
+                out["asn"] = r.autonomous_system_number
+                out["asn_org"] = r.autonomous_system_organization
+            except Exception:
+                pass
+        return out
+
+    def close(self) -> None:
+        for r in (self._country, self._asn):
+            if r is not None:
+                r.close()
+
+
+class HoneyPhoneEngine:
+    def __init__(self, db_path: str, watched_number: str, enricher: MaxMindEnricher) -> None:
+        self.watched_number = watched_number
+        self.enricher = enricher
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calls (
+                    event_id TEXT PRIMARY KEY,
+                    ts_utc TEXT NOT NULL,
+                    watched_number TEXT NOT NULL,
+                    caller_e164 TEXT NOT NULL,
+                    caller_cc INTEGER,
+                    number_type TEXT,
+                    carrier TEXT,
+                    region TEXT,
+                    source_ip TEXT,
+                    ip_country TEXT,
+                    asn INTEGER,
+                    asn_org TEXT,
+                    rtp_ip TEXT,
+                    transport TEXT,
+                    src_port INTEGER,
+                    dst_port INTEGER,
+                    user_agent TEXT,
+                    sip_call_id TEXT,
+                    sip_contact TEXT,
+                    pai_header TEXT,
+                    stir_shaken TEXT,
+                    ring_duration_s REAL,
+                    conn_hash TEXT NOT NULL,
+                    artifacts_json TEXT NOT NULL,
+                    clues_json TEXT NOT NULL,
+                    risk_score INTEGER NOT NULL
+                )
+                """
+            )
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conn_hash ON calls(conn_hash)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_caller ON calls(caller_e164)")
+
+    @staticmethod
+    def _parse_phone(num: str) -> dict:
+        try:
+            p = phonenumbers.parse(num, "FR")
             return {
-                "e164": phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
-                "country_code": parsed.country_code,
-                "number_type": type_name,
-                "region_estimate": geocoder.description_for_number(parsed, "fr"),
-                "carrier_estimate": carrier.name_for_number(parsed, "fr"),
+                "e164": phonenumbers.format_number(p, phonenumbers.PhoneNumberFormat.E164),
+                "cc": p.country_code,
+                "type": str(number_type(p)),
+                "carrier": carrier.name_for_number(p, "fr") or None,
+                "region": geocoder.description_for_number(p, "fr") or None,
             }
         except phonenumbers.NumberParseException:
-            return {
-                "e164": number,
-                "country_code": None,
-                "number_type": "UNKNOWN",
-                "region_estimate": "inconnu",
-                "carrier_estimate": "inconnu",
-            }
+            return {"e164": num, "cc": None, "type": "UNKNOWN", "carrier": None, "region": None}
 
-    def _detect_server_infra(self, call: IncomingCall, ip_info: dict) -> tuple[bool, list[str], int]:
-        flags: list[str] = []
-        bonus = 0
-        asn_lower = (call.sip_asn_org or "").lower()
-        ua_lower = (call.user_agent or "").lower()
+    def ingest_payload(self, payload: dict) -> dict:
+        now = datetime.now(timezone.utc)
+        ts_utc = payload.get("timestamp_utc") or now.isoformat()
+        event_id = f"ev_{uuid4().hex[:12]}"
 
-        if call.sip_ip in self.allowlisted_ips or (asn_lower and asn_lower in self.allowlisted_asns):
-            return False, ["ALLOWLISTED_INFRA"], -25
+        watched = payload.get("honeypot_number") or self.watched_number
+        caller_meta = self._parse_phone(str(payload["caller_number"]))
+        ip_info = self.enricher.lookup(payload.get("source_ip"))
 
-        if asn_lower:
-            if any(k in asn_lower for k in SERVER_ASN_KEYWORDS):
-                bonus += 35
-                flags.append("SERVER_DATACENTER_ASN")
-            elif any(k in asn_lower for k in VOIP_TRUNK_KEYWORDS):
-                bonus += 20
-                flags.append("WHOLESALE_VOIP_TRUNK")
+        transport = str(payload.get("transport") or "UNKNOWN").upper()
+        src_port = payload.get("src_port")
+        dst_port = payload.get("dst_port")
+        ua = payload.get("user_agent")
+        rtp_ip = payload.get("rtp_ip")
+        sip_call_id = payload.get("sip_call_id")
+        sip_contact = payload.get("sip_contact")
+        pai = payload.get("pai_header")
+        stir = payload.get("stir_shaken")
+        ring_s = float(payload.get("ring_duration_s") or 0.0)
 
-        if any(k in ua_lower for k in ("asterisk", "freeswitch", "sipp", "vicidial", "goip")):
-            bonus += 15
-            flags.append("AUTOMATED_SIP_UA")
-
-        if ip_info.get("routable") and call.ip_country:
-            country = call.ip_country.upper()
-            meta_cc = self._phone_meta(call.caller_number).get("country_code")
-            if meta_cc == 33 and country != "FR":
-                attestation = (call.stir_shaken or "").upper()
-                weight = 10 if attestation == "A" else 25
-                bonus += weight
-                flags.append(f"SIP_IP_MISMATCH:{country}")
-
-        if (call.stir_shaken or "").upper() in {"C", "NONE"}:
-            bonus += 10
-            flags.append(f"WEAK_STIR_SHAKEN:{(call.stir_shaken or '').upper()}")
-
-        return bonus >= 25, flags, bonus
-
-    def _detect_burst(self, caller_e164: str, ts: Optional[float]) -> bool:
-        if ts is None:
-            return False
-        q = self._recent_calls[caller_e164]
-        q.append(ts)
-        while q and (ts - q[0]) > self.burst_window_s:
-            q.popleft()
-        return len(q) >= self.burst_min_calls
-
-    def ingest_call(self, call: IncomingCall) -> dict:
-        meta = self._phone_meta(call.caller_number)
-        ip_info = classify_ip(call.sip_ip)
-
-        matched: list[dict] = []
-        for s in self.scripts:
-            sim = script_similarity(call.transcript, s)
-            if sim >= self.script_threshold:
-                matched.append({"script": s, "similarity": round(sim, 3)})
-
-        is_ping = call.ring_duration_s <= 2.5 and meta["number_type"] != "TOLL_FREE"
-        is_burst = self._detect_burst(meta["e164"], call.timestamp_s)
-        is_server_infra, infra_flags, infra_score = self._detect_server_infra(call, ip_info)
-
-        score = infra_score
-        flags: list[str] = list(infra_flags)
-
-        if is_ping:
-            score += 25
-            flags.append("PING_CALL")
-        if is_burst:
-            score += 20
-            flags.append("CALL_BURST")
-        if matched:
-            score += 35
-            flags.append("SCRIPT_MATCH")
-
-        if meta["country_code"] == 33 and meta["number_type"] == "VOIP" and is_server_infra:
-            score += 10
-            flags.append("VIRTUAL_33_ON_SERVER")
-
-        carrier_lower = (meta["carrier_estimate"] or "").lower()
-        if meta["country_code"] == 33 and carrier_lower and not any(c in carrier_lower for c in FR_CARRIER_KEYWORDS):
-            flags.append("NON_MNO_FR_CARRIER")
-
-        record = {
-            "from": meta["e164"],
-            "to": call.honeypot_number,
-            "ring_duration_s": call.ring_duration_s,
-            "is_ping": is_ping,
-            "is_burst": is_burst,
-            "is_server_infra": is_server_infra,
-            "matched_scripts": matched,
-            "meta": meta,
-            "ip_info": ip_info,
-            "ip_country": call.ip_country,
-            "risk_score": max(0, min(score, 100)),
-            "flags": sorted(set(flags)),
-        }
-        self.events.append(record)
-        return record
-
-    def build_graph(self) -> dict:
-        nodes = {self.honeypot_number: {"id": self.honeypot_number, "type": "honeypot"}}
-        edges = defaultdict(
-            lambda: {
-                "count": 0,
-                "ping_count": 0,
-                "server_hits": 0,
-                "max_score": 0,
-                "flags": set(),
+        text_blob = " ".join(
+            str(x)
+            for x in (
+                payload.get("transcript", ""),
+                payload.get("dtmf_or_callback", ""),
+                sip_contact or "",
+                pai or "",
+            )
+            if x
+        )
+        emails = sorted({m.lower() for m in EMAIL_RE.findall(text_blob)})
+        urls = sorted({u.rstrip(".,);]") for u in URL_RE.findall(text_blob)})
+        alt_numbers = sorted(
+            {
+                m.group(0)
+                for m in PHONE_IN_TEXT_RE.finditer(text_blob)
+                if m.group(0) != caller_meta["e164"]
             }
         )
 
-        for ev in self.events:
-            src, dst = ev["from"], ev["to"]
-            nodes[src] = {
-                "id": src,
-                "type": "caller",
-                "number_type": ev["meta"]["number_type"],
-                "region_estimate": ev["meta"]["region_estimate"],
-                "carrier_estimate": ev["meta"]["carrier_estimate"],
-                "server_infra": ev["is_server_infra"],
-            }
-            edge = edges[(src, dst)]
-            edge["count"] += 1
-            edge["ping_count"] += int(ev["is_ping"])
-            edge["server_hits"] += int(ev["is_server_infra"])
-            edge["max_score"] = max(edge["max_score"], ev["risk_score"])
-            edge["flags"].update(ev["flags"])
+        conn_hash = hashlib.sha256(
+            "|".join(
+                [
+                    ip_info["ip"] or "",
+                    str(ip_info["asn"] or ""),
+                    (ua or "").strip().lower(),
+                    transport,
+                    str(dst_port or ""),
+                ]
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        clues: list[str] = []
+        score = 0
+
+        if ring_s <= 2.5:
+            score += 25
+            clues.append("SHORT_RING_PING")
+        if ip_info["country_iso"] and caller_meta["cc"] == 33 and ip_info["country_iso"] != "FR":
+            score += 20
+            clues.append(f"COUNTRY_MISMATCH:CALLER_FR_VS_IP_{ip_info['country_iso']}")
+        if rtp_ip and ip_info["ip"] and rtp_ip != ip_info["ip"]:
+            score += 15
+            clues.append(f"MEDIA_IP_SPLIT:RTP_{rtp_ip}")
+        if pai and caller_meta["e164"] not in pai:
+            score += 15
+            clues.append("PAI_DIFFERS_FROM_FROM_HEADER")
+        if (stir or "").upper() in {"", "NONE", "C"}:
+            score += 10
+            clues.append("WEAK_OR_MISSING_STIR_SHAKEN")
+        if emails:
+            clues.append("EMAIL_EXPOSED")
+        if alt_numbers:
+            clues.append("ALT_NUMBER_IN_PAYLOAD")
+
+        with self.lock:
+            same_fp_callers = [
+                r[0]
+                for r in self.conn.execute(
+                    "SELECT DISTINCT caller_e164 FROM calls WHERE conn_hash = ? AND caller_e164 != ?",
+                    (conn_hash, caller_meta["e164"]),
+                ).fetchall()
+            ]
+            if same_fp_callers:
+                score += 20
+                clues.append(f"SHARED_CONN_HASH_WITH:{','.join(same_fp_callers[:5])}")
+
+            recent_rows = self.conn.execute(
+                "SELECT ts_utc FROM calls WHERE caller_e164 = ? ORDER BY ts_utc DESC LIMIT 5",
+                (caller_meta["e164"],),
+            ).fetchall()
+            if len(recent_rows) >= 2:
+                score += 15
+                clues.append("REPEAT_CALLER_PATTERN")
+
+            score = min(score, 100)
+            artifacts = {"emails": emails, "urls": urls, "alt_numbers": alt_numbers}
+
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        event_id,
+                        ts_utc,
+                        watched,
+                        caller_meta["e164"],
+                        caller_meta["cc"],
+                        caller_meta["type"],
+                        caller_meta["carrier"],
+                        caller_meta["region"],
+                        ip_info["ip"],
+                        ip_info["country_iso"],
+                        ip_info["asn"],
+                        ip_info["asn_org"],
+                        rtp_ip,
+                        transport,
+                        src_port,
+                        dst_port,
+                        ua,
+                        sip_call_id,
+                        sip_contact,
+                        pai,
+                        stir,
+                        ring_s,
+                        conn_hash,
+                        json.dumps(artifacts, ensure_ascii=False),
+                        json.dumps(clues, ensure_ascii=False),
+                        score,
+                    ),
+                )
 
         return {
-            "product": "HoneyPhone OSS",
-            "version": HONEYPHONE_OSS_VERSION,
-            "nodes": list(nodes.values()),
-            "edges": [
-                {
-                    "source": src,
-                    "target": dst,
-                    "count": v["count"],
-                    "ping_count": v["ping_count"],
-                    "server_hits": v["server_hits"],
-                    "max_score": v["max_score"],
-                    "flags": sorted(v["flags"]),
-                }
-                for (src, dst), v in edges.items()
-            ],
+            "event_id": event_id,
+            "ts_utc": ts_utc,
+            "watched_number": watched,
+            "caller": caller_meta,
+            "network": ip_info,
+            "conn_hash": conn_hash,
+            "artifacts": artifacts,
+            "clues": clues,
+            "risk_score": score,
         }
 
-    def export_graph(self, path: str = "honeyphone_oss_graph.json") -> str:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.build_graph(), f, indent=2, ensure_ascii=False)
-        return path
+    def dossier(self, caller_e164: str) -> dict:
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT ts_utc, watched_number, source_ip, ip_country, asn, asn_org,
+                       rtp_ip, transport, user_agent, pai_header, conn_hash,
+                       artifacts_json, clues_json, risk_score
+                FROM calls WHERE caller_e164 = ? ORDER BY ts_utc DESC
+                """,
+                (caller_e164,),
+            ).fetchall()
+
+        ips = sorted({r[2] for r in rows if r[2]})
+        countries = sorted({r[3] for r in rows if r[3]})
+        asns = sorted({f"{r[4]} ({r[5]})" for r in rows if r[4] or r[5]})
+        hashes = sorted({r[10] for r in rows if r[10]})
+        emails: set[str] = set()
+        alt_nums: set[str] = set()
+        habits = defaultdict(int)
+
+        for r in rows:
+            art = json.loads(r[11])
+            emails.update(art.get("emails", []))
+            alt_nums.update(art.get("alt_numbers", []))
+            hour = r[0][11:13] if len(r[0]) >= 13 else "??"
+            habits[f"hour_{hour}"] += 1
+
+        linked_callers: set[str] = set()
+        if hashes:
+            placeholders = ",".join("?" for _ in hashes)
+            with self.lock:
+                for (other,) in self.conn.execute(
+                    f"SELECT DISTINCT caller_e164 FROM calls WHERE conn_hash IN ({placeholders}) AND caller_e164 != ?",
+                    (*hashes, caller_e164),
+                ).fetchall():
+                    linked_callers.add(other)
+
+        return {
+            "caller_e164": caller_e164,
+            "total_calls": len(rows),
+            "ips_observed": ips,
+            "ip_countries": countries,
+            "asns": asns,
+            "conn_hashes": hashes,
+            "linked_numbers_by_fingerprint": sorted(linked_callers),
+            "emails_observed": sorted(emails),
+            "alt_numbers_observed": sorted(alt_nums),
+            "hour_habits": dict(sorted(habits.items())),
+            "max_risk_score": max((r[13] for r in rows), default=0),
+        }
+
+
+def make_handler(engine: HoneyPhoneEngine):
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, data: dict) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            if self.path != "/ingest":
+                self._send_json(404, {"error": "not_found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                if "caller_number" not in payload:
+                    self._send_json(400, {"error": "caller_number_required"})
+                    return
+                res = engine.ingest_payload(payload)
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/dossier/"):
+                num = self.path.removeprefix("/dossier/")
+                self._send_json(200, engine.dossier(num))
+                return
+            self._send_json(404, {"error": "not_found"})
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    return Handler
 
 
 if __name__ == "__main__":
-    num = input("Numéro HoneyPhone OSS (ex. +33939000000) : ").strip() or "+33939000000"
-    hp = HoneyPhoneOSS(honeypot_number=num)
-    hp.ingest_call(
-        IncomingCall(
-            num,
-            "+33186650000",
-            1.1,
-            "",
-            "51.77.0.1",
-            "DE",
-            sip_asn_org="OVH SAS",
-            stir_shaken="NONE",
-            timestamp_s=1000.0,
-        )
+    watched = input("Ton numéro à surveiller (E.164, ex. +33939000000) : ").strip()
+    if not watched:
+        raise SystemExit("Numéro obligatoire.")
+
+    host = os.getenv("HONEYPHONE_HOST", "127.0.0.1")
+    port = int(os.getenv("HONEYPHONE_PORT", "8787"))
+    db_path = os.getenv("HONEYPHONE_DB", "honeyphone_real.sqlite")
+
+    enricher = MaxMindEnricher(
+        country_db=os.getenv("GEOIP_COUNTRY_DB"),
+        asn_db=os.getenv("GEOIP_ASN_DB"),
     )
-    hp.ingest_call(
-        IncomingCall(
-            num,
-            "+33612345678",
-            14.0,
-            "oui bonjour gabrielle des energie fossiles",
-            "51.210.0.1",
-            "FR",
-            sip_asn_org="Orange SA",
-            stir_shaken="A",
-            timestamp_s=1060.0,
-        )
-    )
-    print("Exporté :", hp.export_graph())
+    engine = HoneyPhoneEngine(db_path=db_path, watched_number=watched, enricher=enricher)
+
+    server = ThreadingHTTPServer((host, port), make_handler(engine))
+    print(f"Écoute réelle sur http://{host}:{port} | Numéro : {watched} | DB : {db_path}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        enricher.close()
